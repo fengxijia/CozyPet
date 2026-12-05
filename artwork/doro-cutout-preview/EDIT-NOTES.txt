@@ -1,0 +1,8 @@
+Preview only — not installed or substituted into any GIF.
+Tool: built-in imagegen, transparent_background=true.
+Source: doro-angry-2.gif, frame 1 (zero-based), extracted unchanged into source-frame.png.
+Output: white-background-cutout-v1.png; RGBA 1254x1254, real alpha channel 0–255.
+This is a generative single-frame cutout preview, not a pixel-identical mask or an animated GIF.
+
+Exact prompt:
+Use case: background-extraction. Edit the provided original GIF frame only by removing its exterior near-white rectangular background to genuine alpha transparency. This is a faithful cutout preview for a desktop pet, NOT a redesign. Preserve the exact original Doro character: pink hair, purple half-lidded eyes, expression, rose hair ornament and bow, the asymmetrical curved white body, and the thick irregular black outer outline. All white enclosed INSIDE the character outline must remain opaque white. Preserve original pose, proportions, silhouette, line thickness, colors, and slightly soft low-resolution meme look. Do not smooth, redraw, reinterpret, add feet, add detail, change the face, add shadows, glow, text, or a border. Keep the entire character visible in its original square composition. Outside the character: transparent, never solid white or a simulated checkerboard. Output a transparent PNG cutout.

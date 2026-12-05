@@ -65,6 +65,8 @@ enum SettingsKeys {
 }
 
 private let defaultTTSEnabled = true
+private let defaultChatModel = "deepseek-v4.1-flash-1017"
+private let defaultChatBaseURL = "https://aihubmix.com/v1"
 
 struct SettingsView: View {
     static func isTTSEnabled(_ defaults: UserDefaults = .standard) -> Bool {
@@ -84,8 +86,8 @@ struct SettingsView: View {
     @AppStorage(SettingsKeys.claudeModel) private var claudeModel: String = "claude-opus-4-7"
 
     @AppStorage(SettingsKeys.openaiAPIKey) private var openaiKey: String = ""
-    @AppStorage(SettingsKeys.openaiBaseURL) private var openaiBase: String = "https://generativelanguage.googleapis.com/v1beta/openai/"
-    @AppStorage(SettingsKeys.openaiModel) private var openaiModel: String = "gemini-2.5-flash"
+    @AppStorage(SettingsKeys.openaiBaseURL) private var openaiBase: String = defaultChatBaseURL
+    @AppStorage(SettingsKeys.openaiModel) private var openaiModel: String = defaultChatModel
 
     @AppStorage(SettingsKeys.ttsEnabled) private var ttsEnabled: Bool = defaultTTSEnabled
     @AppStorage(SettingsKeys.ttsBackend) private var ttsBackend: String = TTSBackend.hybridTaffy.rawValue
@@ -316,7 +318,7 @@ struct SettingsView: View {
     }
 
     /// 这只宠物用什么声音 —— 空串 = 跟随默认（塔菲混合、其它 ElevenLabs）。
-    /// ElevenLabs 的 key / voice id 等仍在「语音」标签页里共用配置。
+    /// ElevenLabs 的 key 共用；voice ID 可按宠物覆盖。
     @ViewBuilder
     private var petVoicePicker: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -335,6 +337,13 @@ struct SettingsView: View {
             Text("默认：永雏塔菲走「混合塔菲」（本地中文 + ElevenLabs 英文），其它宠物走 ElevenLabs（需在「语音」页填 key 与 voice id）。当前生效：\(currentVoiceLabel)")
                 .font(.caption2).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            TextField("这只宠物专用的 ElevenLabs voice ID（留空沿用全局）", text: Binding(
+                get: { petStore.active.elevenLabsVoiceID ?? "" },
+                set: { v in petStore.updateActive { $0.elevenLabsVoiceID = v.isEmpty ? nil : v } }
+            ))
+            .textFieldStyle(.roundedBorder)
+            Text("本地塔菲音色不使用此项；混合模式的英文部分使用此项。")
+                .font(.caption2).foregroundStyle(.secondary)
         }
     }
 
@@ -342,23 +351,27 @@ struct SettingsView: View {
         TTSBackend(rawValue: petStore.active.resolvedVoiceBackend)?.label ?? petStore.active.resolvedVoiceBackend
     }
 
-    /// 当前宠物的自定义形象区：逐状态选图 + 打开素材文件夹 + 刷新。
-    /// 折叠在 DisclosureGroup 里，11 个状态不至于把宠物档案撑得太长。
+    /// 当前宠物的形象素材：情绪循环图与一次性动作图分别管理。
     private var spriteCustomizer: some View {
-        DisclosureGroup("形象（每个状态一张动图）") {
+        DisclosureGroup("形象与动作素材") {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Button("打开素材文件夹") { openSpriteFolder() }
                     Button("刷新") { refreshSprites() }
                     Spacer()
                 }
-                Text("每一行：🔍 浏览器搜「角色 + 状态」的 GIF（保存到本机再回来导入）；「选图…」从本机导入。文件名规则：idle.gif / cheer.gif…，变体加 -2…-5。")
+                Text("在右键桌宠的「切换表情」中播放。跑步使用左右跑素材，持续往返直到选择其他表情；其他动作结束后恢复当前情绪。支持 GIF / WebP / APNG，没有素材的动作不会显示。")
                     .font(.caption2).foregroundStyle(.secondary)
                 if let err = spriteImportError {
                     Text(err).font(.caption2).foregroundStyle(.red)
                 }
                 ForEach(PetMood.allCases, id: \.self) { mood in
                     spriteRow(mood)
+                }
+                Divider()
+                Text("动作").font(.caption).bold()
+                ForEach(PetAction.allCases.filter { $0 != .run }, id: \.self) { action in
+                    actionSpriteRow(action)
                 }
             }
             .id(spriteRefreshToken)   // 换图后强制重算下面各行状态
@@ -399,12 +412,40 @@ struct SettingsView: View {
         .font(.caption)
     }
 
+    private func actionSpriteRow(_ action: PetAction) -> some View {
+        let prefix = petStore.active.assetPrefix
+        let key = "action-\(action.rawValue)"
+        let isCustom = PetSprites.customSpriteURL(prefix: prefix, mood: key) != nil
+        let hasBundle = bundleSpriteExists(prefix: prefix, mood: key)
+        return HStack(spacing: 8) {
+            Text(action.label).frame(width: 52, alignment: .leading)
+            Text(isCustom ? "已自定义" : (hasBundle ? "内置" : "缺素材"))
+                .foregroundStyle(isCustom ? Color.green : (hasBundle ? Color.secondary : Color.orange))
+            Spacer()
+            Button {
+                searchGifInBrowser(query: "\(petStore.active.name) \(action.label) gif")
+            } label: { Image(systemName: "magnifyingglass") }
+            .help("搜索这只宠物的\(action.label)动画")
+            Button(isCustom ? "换图…" : "选图…") { pickSprite(key: key, label: action.label) }
+            if isCustom {
+                Button {
+                    PetSprites.removeUserSprites(prefix: prefix, mood: key)
+                    refreshSprites()
+                } label: { Image(systemName: "arrow.uturn.backward") }
+                .help("移除自定义动作素材")
+            }
+        }
+        .font(.caption)
+    }
+
     /// 拼「宠物名 + 状态 + gif」给 Google Images,带 `itp:animated` 滤掉静态图。
     /// 不在 app 里嵌搜索 UI / 调 API —— 用户右键存图后回来点「选图…」即可。
     /// 中文 / 英文 / 混搜都吃,UTF-8 percent-encoding 走 urlQueryAllowed。
     private func searchGifInBrowser(for mood: PetMood) {
-        let petName = petStore.active.name.trimmingCharacters(in: .whitespaces)
-        let query = "\(petName) \(mood.label) gif"
+        searchGifInBrowser(query: "\(petStore.active.name) \(mood.label) gif")
+    }
+
+    private func searchGifInBrowser(query: String) {
         let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
         let urlStr = "https://www.google.com/search?q=\(encoded)&tbm=isch&tbs=itp:animated"
         if let url = URL(string: urlStr) {
@@ -426,17 +467,21 @@ struct SettingsView: View {
     }
 
     private func pickSprite(for mood: PetMood) {
+        pickSprite(key: mood.rawValue, label: mood.label)
+    }
+
+    private func pickSprite(key: String, label: String) {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.gif, .png, .webP, .heic]
-        panel.title = "选「\(mood.label)」的动图"
-        panel.message = "选一张 GIF / PNG / WebP，会成为当前宠物「\(mood.label)」状态的形象。建议用会动的 GIF。"
+        panel.title = "选「\(label)」的动图"
+        panel.message = "选一张 GIF / PNG / WebP，作为当前宠物「\(label)」的素材。动作推荐透明背景的动画。"
         guard panel.runModal() == .OK, let src = panel.url else { return }
         do {
             let dest = try PetSprites.importSprite(
-                from: src, prefix: petStore.active.assetPrefix, mood: mood.rawValue
+                from: src, prefix: petStore.active.assetPrefix, mood: key
             )
             SDImageCache.shared.removeImage(forKey: dest.absoluteString, fromDisk: true)
             spriteImportError = nil
@@ -493,8 +538,15 @@ struct SettingsView: View {
             HStack {
                 TextField("模型名", text: $openaiModel)
                     .textFieldStyle(.roundedBorder)
-                    .help("Gemini: gemini-2.5-flash / gemini-2.5-pro / gemini-2.0-flash\nOpenAI: gpt-5 / gpt-4o-mini\naihubmix 支持上面所有模型名\nOllama: llama3.1:8b 之类")
+                    .help("推荐：deepseek-v4.1-flash-1017（AIHubMix）\nGemini: gemini-3.8-flash / gemini-3.1-flash-lite\n也支持 OpenAI / Ollama 等兼容协议的模型")
                 Menu("常用预设") {
+                    Button("DeepSeek V4.1 Flash（推荐，省钱）") {
+                        openaiBase = defaultChatBaseURL
+                        openaiModel = defaultChatModel
+                    }
+                    Button("Gemini 3.8 Flash（较新，能力强）") { openaiModel = "gemini-3.8-flash" }
+                    Button("Gemini 3.1 Flash-Lite（轻量，便宜）") { openaiModel = "gemini-3.1-flash-lite" }
+                    Divider()
                     Button("Gemini 2.5 Flash（快、便宜）") { openaiModel = "gemini-2.5-flash" }
                     Button("Gemini 2.5 Pro（强、贵）") { openaiModel = "gemini-2.5-pro" }
                     Button("Gemini 2.0 Flash") { openaiModel = "gemini-2.0-flash" }
@@ -800,12 +852,12 @@ struct SettingsView: View {
             )
         case .openai:
             let baseURLString = d.string(forKey: SettingsKeys.openaiBaseURL)
-                ?? "https://generativelanguage.googleapis.com/v1beta/openai/"
+                ?? defaultChatBaseURL
             let baseURL = URL(string: baseURLString)
-                ?? URL(string: "https://generativelanguage.googleapis.com/v1beta/openai/")!
+                ?? URL(string: defaultChatBaseURL)!
             return OpenAIProvider(
                 apiKey: d.string(forKey: SettingsKeys.openaiAPIKey) ?? "",
-                model: d.string(forKey: SettingsKeys.openaiModel) ?? "gemini-2.5-flash",
+                model: d.string(forKey: SettingsKeys.openaiModel) ?? defaultChatModel,
                 baseURL: baseURL
             )
         }
@@ -831,7 +883,9 @@ struct SettingsView: View {
                 voiceKey: "bert-vits2-taffy-zh-2.3"
             )
             let key = d.string(forKey: SettingsKeys.ttsAPIKey) ?? ""
-            let voice = d.string(forKey: SettingsKeys.ttsVoiceID) ?? ""
+            let voice = [pet?.elevenLabsVoiceID, d.string(forKey: SettingsKeys.ttsVoiceID)]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty } ?? ""
             let cloud: (any TTSProvider)?
             if !key.trimmingCharacters(in: .whitespaces).isEmpty,
                !voice.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -860,7 +914,9 @@ struct SettingsView: View {
 
         case .elevenlabs:
             let key = d.string(forKey: SettingsKeys.ttsAPIKey) ?? ""
-            let voice = d.string(forKey: SettingsKeys.ttsVoiceID) ?? ""
+            let voice = [pet?.elevenLabsVoiceID, d.string(forKey: SettingsKeys.ttsVoiceID)]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty } ?? ""
             guard !key.trimmingCharacters(in: .whitespaces).isEmpty,
                   !voice.trimmingCharacters(in: .whitespaces).isEmpty
             else { return nil }

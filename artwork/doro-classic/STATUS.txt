@@ -1,0 +1,8 @@
+Approved appearance: approved-master.png (identical copy of draft-02.png).
+User approved on 2026-10-31: 这个好.
+Preserve this exact design: head proportions, sleepy purple eye shapes, black outlines, rose/bow and body proportions.
+Rejected: draft-01.png (eyes/head drift); rejected-parts-atlas.png (head redesign, attached legs on torso, glow, inaccurate grid).
+No approved layer pack or rebuilt animated model exists yet. Do not ship the rejected atlas or describe it as a finished rig.
+The original GIF profile and previous Live2D profile remain separate and intact.
+
+2026-10-31: Active app restored to original GIF profile doro. New isolated textured-mesh prototype in rig-preview/preview.html. It uses the approved texture directly, modest leg-only deformation and head-lock constraints. Native WebKit checks passed: head unchanged, legs moved, rest pose exactly restored. This is not a complete Live2D model or a layered PSD; hidden-side art, blink and expressive actions remain unfinished. Not installed as active pet.

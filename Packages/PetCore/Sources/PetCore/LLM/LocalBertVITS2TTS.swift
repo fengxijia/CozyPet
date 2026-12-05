@@ -11,7 +11,11 @@ public struct LocalBertVITS2TTS: TTSProvider {
 
     public init(
         baseURL: URL = URL(string: "http://127.0.0.1:47322")!,
-        timeout: TimeInterval = 120
+        // 服务端 CPU 推理很慢（每段 ~30-40s），中英混排会被 split_by_language 切成多段顺序合成，
+        // 整句要几分钟才返回。timeoutInterval 是「多久没收到数据就放弃」，而 server 是合成完才一次性
+        // 返回，所以必须覆盖整段合成耗时；旧的 120s 会让带英文/数字的句子超时 → 整句静音。
+        // 给到 600s 兜底；同一段文字命中 CachingTTSProvider 后是秒级，慢只在首次。
+        timeout: TimeInterval = 600
     ) {
         self.baseURL = baseURL
         self.timeout = timeout

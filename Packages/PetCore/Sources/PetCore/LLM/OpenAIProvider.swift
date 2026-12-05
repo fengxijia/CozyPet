@@ -46,11 +46,15 @@ public struct OpenAIProvider: LLMProvider {
                         messages.append(["role": m.role.rawValue, "content": m.content])
                     }
                     // 故意不带 max_tokens —— 让服务端按模型默认（通常等同上限）出。
-                    let payload: [String: Any] = [
+                    var payload: [String: Any] = [
                         "model": model,
                         "stream": true,
                         "messages": messages,
                     ]
+                    // 桌宠的日常短对话无需长时间推理，推荐的 Flash 后端用非思考模式降低延迟和费用。
+                    if model.hasPrefix("deepseek-v4.1-flash") || model == "deepseek-flash" {
+                        payload["thinking"] = ["type": "disabled"]
+                    }
                     req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
                     // -1005 "network connection was lost"：URLSession 复用陈旧连接

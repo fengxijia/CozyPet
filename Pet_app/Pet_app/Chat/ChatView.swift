@@ -30,6 +30,7 @@ final class ChatModel: ObservableObject {
     private let petStore: PetStore
     private let voice: VoicePlayer
     private var task: Task<Void, Never>?
+    private var requestID = UUID()
 
     init(state: PetStateMachine, petStore: PetStore, voice: VoicePlayer) {
         self.state = state
@@ -137,8 +138,10 @@ final class ChatModel: ObservableObject {
         streaming = ""
         sending = true
         lastError = nil
-        state.noteInteraction()
-        state.mood = .think     // 等回复期间在思考
+        voice.cancel()
+        state.beginConversation()
+        let requestID = UUID()
+        self.requestID = requestID
 
         // 这一轮回复归属当前激活的宠物；历史里别的宠物的话会被标注出来。
         let authorID = petStore.active.id
@@ -165,6 +168,7 @@ final class ChatModel: ObservableObject {
                 var moodResolved = false   // tag 是否已经处理（找到或放弃）
                 var parsedMood: PetMood = .idle
                 for try await delta in provider.chat(persona: persona, history: history) {
+                    guard !Task.isCancelled, self.requestID == requestID, self.petStore.active.id == authorID else { return }
                     raw += delta
                     if !moodResolved {
                         let stripped = raw.drop(while: \.isWhitespace)
@@ -172,13 +176,13 @@ final class ChatModel: ObservableObject {
                             // 不以 [ 开头，肯定不是 tag —— 直接吐字
                             moodResolved = true
                             parsedMood = .idle
-                            if !ttsOn { self.state.mood = .idle }
+                            self.state.updateConversationMood(.idle)
                         } else if raw.contains("]") || raw.count > 30 {
                             let (mood, rest) = Self.extractMoodTag(raw)
                             parsedMood = mood ?? .idle
                             raw = rest
                             moodResolved = true
-                            if !ttsOn { self.state.mood = parsedMood }
+                            self.state.updateConversationMood(parsedMood)
                         } else {
                             // 还在 buffer 里等 ]
                             continue
@@ -196,6 +200,7 @@ final class ChatModel: ObservableObject {
                     if let mood { parsedMood = mood }
                     raw = rest
                 }
+                guard !Task.isCancelled, self.requestID == requestID, self.petStore.active.id == authorID else { return }
                 let final = raw
                 if !final.isEmpty {
                     self.entries.append(ChatEntry(
@@ -208,6 +213,7 @@ final class ChatModel: ObservableObject {
                 // state.say 会等音频准备好再亮气泡（VoicePlayer.onReady 回调），所以这里只调一次。
                 self.state.say(final.isEmpty ? "嗯～" : final, mood: parsedMood, autoHideAfter: 30)
             } catch {
+                guard !Task.isCancelled, self.requestID == requestID, self.petStore.active.id == authorID else { return }
                 self.sending = false
                 self.lastError = String(describing: error)
                 self.state.say("出错了：\(self.lastError ?? "未知")", mood: .sad)
@@ -216,8 +222,11 @@ final class ChatModel: ObservableObject {
     }
 
     func stop() {
+        requestID = UUID()
         task?.cancel()
         sending = false
+        streaming = ""
+        state.cancelConversation()
     }
 }
 

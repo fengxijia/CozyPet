@@ -14,6 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     let workflowStore = WorkflowStore()
     let petStore = PetStore()
     let voice = VoicePlayer()
+    let notesStore = NotesStore()
     /// state 现在依赖 voice + Settings.makeTTSProvider 注入，所以延迟初始化。
     /// 这样所有桌宠 say() 都会自动走 TTS（开屏、提醒、聊天回复）。
     lazy var state: PetStateMachine = PetStateMachine(
@@ -24,11 +25,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     /// 窗口共享同一份 messages，所以无论从哪里发的话上下文都连得上。
     lazy var chat: ChatModel = ChatModel(state: state, petStore: petStore, voice: voice)
 
-    /// 本次启动是否已经念过一遍 workflow todo —— 念过一次就够，再开面板只说开场白。
-    /// 关闭 app 再开会重置（实例本身被销毁）。
-    private var didReadWorkflowThisLaunch = false
+    lazy var notesReader = NotesReader(state: state, store: notesStore, voice: voice)
+    private var morningReflectionDay: Date?
+    private var wakeObserver: NSObjectProtocol?
+    private var petSwitchObservation: AnyCancellable?
+    private var pendingNotesPlayback: Task<Void, Never>?
+    @Published private(set) var isPreparingVoice = false
+    private let lastMorningReflectionKey = "morning.lastCompletedDay"
 
-    /// 显示形态：完整 / 仅图标 / 隐藏。持久化到 UserDefaults。
+    /// 显示形态：正常显示 / 隐藏（旧 mini 设置自动回退到 full）。持久化到 UserDefaults。
     @Published var displayMode: PetDisplayMode = {
         let raw = UserDefaults.standard.string(forKey: "pet.displayMode") ?? PetDisplayMode.full.rawValue
         return PetDisplayMode(rawValue: raw) ?? .full
@@ -41,13 +46,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         petWindowController?.applyDisplayMode(mode)
     }
 
+    func performPetAction(_ action: PetAction) {
+        state.perform(action)
+        petWindowController?.move(for: action)
+    }
+
+    func stepPetExpression(by delta: Int, actions: [PetAction]) {
+        let blocked = state.hasPriorityExpression
+        UserDefaults.standard.set([
+            "time": Date.now.timeIntervalSince1970,
+            "blockedByEmotion": blocked,
+            "conversationActive": state.conversationActive,
+            "voicePlaying": voice.isPlaying,
+            "voicePaused": voice.isPaused,
+            "bubbleVisible": state.bubbleVisible
+        ], forKey: "pet.keyboard.lastDispatch")
+        guard !blocked else { return }
+        state.stepExpression(by: delta, actions: actions)
+        if let action = state.action { petWindowController?.move(for: action) }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        petSwitchObservation = petStore.$roster.map(\.active).removeDuplicates().dropFirst().sink { [weak self] _ in
+            self?.cancelCurrentPetAudio()
+        }
         invalidatePetGifCache()
         showPet()
         // 登录后第一件事：弹工作流面板。哪怕工作流为空也提示用户去配置。
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 300_000_000)
             self.openWorkflowPanel()
+            self.beginMorningReflectionIfNeeded()
         }
         // 本地 Taffy TTS 服务：仅当 backend 选了本地 & 总开关打开时自动拉起。
         syncLocalTTSServerWithSettings()
@@ -55,11 +84,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
             self, selector: #selector(handleTTSBackendChanged),
             name: .ttsBackendChanged, object: nil
         )
+        // 合盖过夜后也能迎接新一天；同一天重新开面板或唤醒不会反复播放。
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.beginMorningReflectionIfNeeded() }
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        pendingNotesPlayback?.cancel()
+        notesReader.stop()
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
         // 不让 Python 子进程变孤儿
         LocalTTSServer.shared.stop()
+    }
+
+    private func cancelCurrentPetAudio() {
+        chat.stop()
+        pendingNotesPlayback?.cancel()
+        pendingNotesPlayback = nil
+        isPreparingVoice = false
+        notesReader.stop(resetPosition: true)
+        voice.cancel()
+        state.resetForPetSwitch()
+    }
+
+    func startNotesPlayback() {
+        pendingNotesPlayback?.cancel()
+        guard state.canSpeak else {
+            state.showStatus("这只宠物还没有可用的声线，请在设置里配置语音。")
+            return
+        }
+        let backend = petStore.active.resolvedVoiceBackend
+        guard backend == TTSBackend.bertVITS2Local.rawValue || backend == TTSBackend.hybridTaffy.rawValue else {
+            notesReader.start()
+            return
+        }
+        let server = LocalTTSServer.shared
+        if server.status == .ready {
+            notesReader.start()
+            return
+        }
+        server.startIfNeeded()
+        isPreparingVoice = true
+        state.showStatus("正在准备这只宠物的声音，准备好就会播放…")
+        pendingNotesPlayback = Task { @MainActor [weak self] in
+            for _ in 0..<180 {
+                guard let self, !Task.isCancelled else { return }
+                switch server.status {
+                case .ready:
+                    self.isPreparingVoice = false
+                    self.pendingNotesPlayback = nil
+                    self.notesReader.start()
+                    return
+                case .notInstalled, .crashed:
+                    self.isPreparingVoice = false
+                    self.pendingNotesPlayback = nil
+                    self.state.showStatus("本地声音服务没有启动，请到设置里检查。")
+                    return
+                default:
+                    try? await Task.sleep(for: .milliseconds(500))
+                }
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.isPreparingVoice = false
+            self.pendingNotesPlayback = nil
+            self.state.showStatus("声音准备超时，请到设置里检查本地服务。")
+        }
     }
 
     @objc private func handleTTSBackendChanged() {
@@ -125,32 +219,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
 
     func openWorkflowPanel() {
         if workflowWindow == nil {
-            let view = WorkflowPanel(state: state, store: workflowStore, voice: voice)
+            let view = WorkflowPanel(state: state, store: workflowStore, voice: voice,
+                                     notesStore: notesStore, notesReader: notesReader)
             workflowWindow = makeUtilityWindow(title: "今日工作流", content: view)
         }
         workflowWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
 
-        if didReadWorkflowThisLaunch {
-            // 这次启动已经念过了 —— 后续再开面板只说开场白，不再唠叨整条 todo。
-            speakWhenTTSReady { [weak self] in
-                self?.state.say("今天先做这几件事～", mood: .cheer, autoHideAfter: 30)
-            }
-            return
-        }
-        didReadWorkflowThisLaunch = true
-        let steps = workflowStore.activeSteps
+    private func beginMorningReflectionIfNeeded() {
+        let today = Calendar.current.startOfDay(for: .now)
+        let lastCompleted = UserDefaults.standard.object(forKey: lastMorningReflectionKey) as? Date
+        guard morningReflectionDay != today, lastCompleted != today else { return }
+        morningReflectionDay = today
+        let interactionID = state.interactionID
         speakWhenTTSReady { [weak self] in
-            self?.state.say("今天先做这几件事～", mood: .cheer, autoHideAfter: 30) { natural in
-                guard natural else { return }
-                self?.readWorkflowSteps(steps, at: 0)
+            guard let self, self.state.interactionID == interactionID else { return }
+            self.notesReader.start(greeting: "新的一天开始了。让我们来复习一下之前的感悟。") { [weak self] in
+                guard let self else { return }
+                UserDefaults.standard.set(today, forKey: self.lastMorningReflectionKey)
             }
         }
     }
 
     /// 本地 / 混合后端冷启动时，Bert-VITS2 模型要几秒才加载完。开场白等 server ready 再念，
     /// 否则开机第一句会因为 server 还在 loading 而合成失败、变成静音。
-    /// 云端 backend 或没开 TTS 时立即念。最多等 20s，超时也照念（至少弹出气泡）。
+    /// 云端 backend 或没开 TTS 时立即念。最多等 90s，超时也照念（至少弹出气泡）。
     private func speakWhenTTSReady(_ say: @escaping @MainActor () -> Void) {
         let d = UserDefaults.standard
         // 用「当前激活宠物」实际解析出的后端来判断要不要等本地 server —— say() 也是按 active pet
@@ -175,18 +269,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
                 }
             }
             say()
-        }
-    }
-
-    /// 念完一条工作流的 say，自然结束才接下一条；
-    /// 用户中途点了启动 / 别的 state.say 抢走音频会拿到 natural=false，链式自动断掉。
-    /// 不切表情：有些 step 内容是凶 / 丧的，强行切表情反而违和；保持当前表情即可。
-    private func readWorkflowSteps(_ steps: [WorkflowStep], at idx: Int) {
-        guard idx < steps.count else { return }
-        let line = steps[idx].say ?? steps[idx].id
-        state.say(line, mood: state.mood, autoHideAfter: 8) { [weak self] natural in
-            guard natural else { return }
-            self?.readWorkflowSteps(steps, at: idx + 1)
         }
     }
 

@@ -1,0 +1,5 @@
+Doro model: 0x4682B4, via https://github.com/MelanTech/Dororo
+Model: https://afdian.com/p/181458b4353211efa9f352540025c377
+Personal local prototype; model rights remain with their owners.
+PixiJS 6.5.10 and pixi-live2d-display 0.4.0: MIT.
+Cubism Core: Live2D proprietary license, see header in core.js.

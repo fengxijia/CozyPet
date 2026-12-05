@@ -14,6 +14,8 @@ public struct PetProfile: Codable, Identifiable, Sendable, Equatable {
     /// `hybrid_taffy` / `elevenlabs` / `bertvits2_local`）。
     /// nil = 按默认规则（见 `resolvedVoiceBackend`）：塔菲用混合塔菲，其它宠物用 ElevenLabs。
     public var voiceBackend: String?
+    /// 当前宠物专用的 ElevenLabs voice ID。nil / 空串沿用全局默认，兼容旧档案。
+    public var elevenLabsVoiceID: String?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -21,6 +23,7 @@ public struct PetProfile: Codable, Identifiable, Sendable, Equatable {
         case assetPrefix = "asset_prefix"
         case persona
         case voiceBackend = "voice_backend"
+        case elevenLabsVoiceID = "elevenlabs_voice_id"
     }
 
     public init(
@@ -28,13 +31,15 @@ public struct PetProfile: Codable, Identifiable, Sendable, Equatable {
         name: String,
         assetPrefix: String,
         persona: Persona,
-        voiceBackend: String? = nil
+        voiceBackend: String? = nil,
+        elevenLabsVoiceID: String? = nil
     ) {
         self.id = id
         self.name = name
         self.assetPrefix = assetPrefix
         self.persona = persona
         self.voiceBackend = voiceBackend
+        self.elevenLabsVoiceID = elevenLabsVoiceID
     }
 
     /// 实际生效的声音后端。显式设了就用；没设时：本地 Bert-VITS2 模型本身是「塔菲」音色，

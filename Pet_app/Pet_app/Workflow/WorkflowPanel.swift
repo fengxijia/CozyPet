@@ -198,7 +198,8 @@ struct WorkflowPanel: View {
     @Bindable var state: PetStateMachine
     @ObservedObject var store: WorkflowStore
     @ObservedObject var voice: VoicePlayer
-    @StateObject private var notesStore = NotesStore()
+    @ObservedObject var notesStore: NotesStore
+    @ObservedObject var notesReader: NotesReader
     @StateObject private var vaultStore = VaultStore()
     /// 编辑器单独开一个浮动 NSWindow（而不是 .sheet）—— 这样可以拖到旁边，
     /// 不挡住后面的工作流面板。生命周期跟随 WorkflowPanel。
@@ -353,7 +354,7 @@ struct WorkflowPanel: View {
             Divider()
             switch bottomTab {
             case .notes:
-                NotesPanel(state: state, store: notesStore, voice: voice)
+                NotesPanel(state: state, store: notesStore, reader: notesReader)
             case .vault:
                 VaultPanel(store: vaultStore)
             }
@@ -1069,32 +1070,10 @@ private struct ActionEditorRow: View {
 
 // MARK: - 爱心便签 (Encouragement notes)
 
-struct WorkflowNote: Identifiable, Codable, Hashable {
-    var id: UUID = UUID()
-    var text: String = ""
-    var icon: String = NoteIcon.default
-
-    enum CodingKeys: String, CodingKey { case id, text, icon }
-
-    init(id: UUID = UUID(), text: String = "", icon: String = NoteIcon.default) {
-        self.id = id
-        self.text = text
-        self.icon = icon
-    }
-
-    // 老数据没有 icon 字段 —— 缺省给个 ❤️，不要让一次解码失败把整组便签都清空。
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.id = try c.decode(UUID.self, forKey: .id)
-        self.text = try c.decode(String.self, forKey: .text)
-        self.icon = (try? c.decode(String.self, forKey: .icon)) ?? NoteIcon.default
-    }
-}
-
 /// 便签前面的小图案 —— 暖心 / 效率建议 / 灵感 等。用 emoji 而不是 SF Symbol，
 /// 颜色和语义一眼能分清，列表里也不至于全是粉色心。
 enum NoteIcon {
-    static let `default` = "❤️"
+    static let `default` = WorkflowNote.defaultIcon
     static let options: [(emoji: String, label: String)] = [
         ("❤️", "暖心"),
         ("💡", "效率建议"),
@@ -1115,6 +1094,9 @@ final class NotesStore: ObservableObject {
     private let file = AppPaths.notesFile
 
     init() { reload() }
+
+    var activeNotes: [WorkflowNote] { notes.filter { !$0.isArchived } }
+    var archivedNotes: [WorkflowNote] { notes.filter(\.isArchived) }
 
     func reload() {
         guard FileManager.default.fileExists(atPath: file.path),
@@ -1159,8 +1141,18 @@ final class NotesStore: ObservableObject {
         persist()
     }
 
-    func move(from offsets: IndexSet, to destination: Int) {
-        notes.move(fromOffsets: offsets, toOffset: destination)
+    func setArchived(id: UUID, _ archived: Bool) {
+        guard let index = notes.firstIndex(where: { $0.id == id }),
+              notes[index].isArchived != archived else { return }
+        notes[index].archived = archived ? true : nil
+        persist()
+    }
+
+    func moveActiveNotes(from offsets: IndexSet, to destination: Int) {
+        var active = activeNotes
+        let archived = archivedNotes
+        active.move(fromOffsets: offsets, toOffset: destination)
+        notes = active + archived
         persist()
     }
 
@@ -1179,35 +1171,31 @@ final class NotesStore: ObservableObject {
 private struct NotesPanel: View {
     let state: PetStateMachine
     @ObservedObject var store: NotesStore
-    @ObservedObject var voice: VoicePlayer
+    @ObservedObject var reader: NotesReader
     @State private var ttsAlert: String?
-    /// 下一条要念的便签下标。被工作流打断后用它续读；念完整轮归零。
-    @State private var currentIndex: Int = 0
-    /// 真正在念便签（区别于"工作流也在用 voice"）。
-    /// 喇叭按钮只看这个，不看全局 voice.isPlaying，否则工作流播 todo 时这边喇叭也会跟着切成停止图标。
-    @State private var isReadingNotes: Bool = false
+    @State private var archivedExpanded = false
 
     private var hasContent: Bool {
-        store.notes.contains { !$0.text.trimmingCharacters(in: .whitespaces).isEmpty }
+        store.activeNotes.contains { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Spacer()
-                Text("\(store.notes.count)")
+                Text("\(store.activeNotes.count)")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 Button {
                     toggleSpeak()
                 } label: {
-                    Image(systemName: isReadingNotes ? "stop.circle.fill" : "speaker.wave.2.fill")
+                    Image(systemName: reader.isReading ? "stop.circle.fill" : "speaker.wave.2.fill")
                         .font(.system(size: 14))
-                        .foregroundStyle(isReadingNotes ? .pink : .secondary)
+                        .foregroundStyle(reader.isReading ? .pink : .secondary)
                 }
                 .buttonStyle(.borderless)
-                .disabled(!hasContent && !isReadingNotes)
-                .help(isReadingNotes ? "停止" : "依次念出全部便签")
+                .disabled(!hasContent && !reader.isReading)
+                .help(reader.isReading ? "停止" : "朗读未归档的便签")
 
                 Button {
                     store.add()
@@ -1222,12 +1210,12 @@ private struct NotesPanel: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
 
-            if store.notes.isEmpty {
+            if store.activeNotes.isEmpty {
                 VStack(spacing: 4) {
-                    Text("写点强心 / 温馨的话留给未来的自己")
+                    Text(store.archivedNotes.isEmpty ? "写点强心 / 温馨的话留给未来的自己" : "便签都已归档，暂不参与朗读")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Text("点 +「添加」")
+                    Text(store.archivedNotes.isEmpty ? "点 +「添加」" : "可从下方恢复，或添加新的感悟")
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                 }
@@ -1235,7 +1223,7 @@ private struct NotesPanel: View {
                 .padding()
             } else {
                 List {
-                    ForEach(store.notes) { note in
+                    ForEach(store.activeNotes) { note in
                         NoteRow(
                             text: Binding(
                                 get: { note.text },
@@ -1243,21 +1231,26 @@ private struct NotesPanel: View {
                             ),
                             icon: note.icon,
                             onIconChange: { store.updateIcon(note.id, $0) },
+                            onArchive: {
+                                reader.stop()
+                                store.setArchived(id: note.id, true)
+                            },
                             onDelete: {
-                                stopReadingNotes()
+                                reader.stop()
                                 store.delete(note.id)
                             },
-                            onBeginEdit: { stopReadingNotes() }
+                            onBeginEdit: { reader.stop() }
                         )
                         .listRowSeparator(.hidden)
                         .listRowBackground(Color.clear)
                         .listRowInsets(EdgeInsets(top: 3, leading: 8, bottom: 3, trailing: 8))
                     }
-                    .onMove { store.move(from: $0, to: $1) }
+                    .onMove { store.moveActiveNotes(from: $0, to: $1) }
                 }
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
             }
+            archivedSection
         }
         .alert("提示", isPresented: Binding(
             get: { ttsAlert != nil },
@@ -1267,56 +1260,58 @@ private struct NotesPanel: View {
         } message: {
             Text(ttsAlert ?? "")
         }
-        // 增 / 删 / 调顺序后重新从头读，不要继续指着可能错位的下标。
-        // 改文字（同一组 id）不重置，保持续读体验。
-        .onChange(of: store.notes.map(\.id)) { _, _ in
-            currentIndex = 0
+    }
+
+    @ViewBuilder
+    private var archivedSection: some View {
+        let archived = store.archivedNotes
+        if !archived.isEmpty {
+            DisclosureGroup(isExpanded: $archivedExpanded) {
+                ScrollView {
+                    VStack(spacing: 8) {
+                        ForEach(archived) { note in
+                            HStack(alignment: .top, spacing: 8) {
+                                Text(note.icon)
+                                Text(note.text.isEmpty ? "空白便签" : note.text)
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(3)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                Button {
+                                    reader.stop()
+                                    store.setArchived(id: note.id, false)
+                                } label: {
+                                    Label("恢复", systemImage: "arrow.uturn.backward")
+                                }
+                                .buttonStyle(.borderless)
+                                .controlSize(.small)
+                                .help("恢复到爱心便签，重新参与朗读")
+                            }
+                        }
+                    }
+                    .padding(.vertical, 6)
+                }
+                .frame(maxHeight: 140)
+            } label: {
+                Label("归档（不朗读） \(archived.count)", systemImage: "archivebox")
+                    .font(.subheadline)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(.quaternary.opacity(0.25))
         }
     }
 
-    /// 进入便签编辑前停掉朗读：避免边念边改同一条便签时 TextField 重渲染抖动卡死。
-    private func stopReadingNotes() {
-        guard isReadingNotes else { return }
-        isReadingNotes = false
-        voice.cancel()
-    }
-
     private func toggleSpeak() {
-        if isReadingNotes {
-            // voice.cancel() 会触发当前 state.say 的 onFinish(false)，那里会把 isReadingNotes 设回 false
-            voice.cancel()
+        if reader.isReading {
+            reader.stop()
             return
         }
         guard state.canSpeak else {
             ttsAlert = "当前宠物现在没有可用的语音。到 设置 → 语音 打开「说话时念出来」；走 ElevenLabs 的宠物还要填好 key + Voice ID。"
             return
         }
-        if currentIndex >= store.notes.count { currentIndex = 0 }
-        isReadingNotes = true
-        playNote(at: currentIndex)
-    }
-
-    /// 逐条念：走 state.say —— 桌宠头顶的气泡同步显示该便签文字 + 不切表情（沿用当前表情）。
-    /// 自然播完才往下一条；被打断时 currentIndex 不动，下次按喇叭续读。
-    private func playNote(at idx: Int) {
-        guard idx < store.notes.count else {
-            currentIndex = 0
-            isReadingNotes = false
-            return
-        }
-        let text = store.notes[idx].text.trimmingCharacters(in: .whitespaces)
-        guard !text.isEmpty else {
-            playNote(at: idx + 1)
-            return
-        }
-        currentIndex = idx
-        state.say(text, mood: state.mood, autoHideAfter: 6) { natural in
-            if !natural {
-                isReadingNotes = false
-                return
-            }
-            playNote(at: idx + 1)
-        }
+        reader.start()
     }
 }
 
@@ -1324,6 +1319,7 @@ private struct NoteRow: View {
     @Binding var text: String
     let icon: String
     let onIconChange: (String) -> Void
+    let onArchive: () -> Void
     let onDelete: () -> Void
     /// 进入编辑态前通知父视图（用来停掉正在进行的便签朗读，避免边念边改卡死）。
     var onBeginEdit: () -> Void = {}
@@ -1391,6 +1387,15 @@ private struct NoteRow: View {
                 .foregroundStyle(.secondary.opacity(0.5))
                 .padding(.top, 9)
                 .help("拖动调整顺序")
+
+            Button(action: onArchive) {
+                Image(systemName: "archivebox")
+                    .font(.caption)
+                    .foregroundStyle(.secondary.opacity(0.7))
+            }
+            .buttonStyle(.borderless)
+            .padding(.top, 8)
+            .help("归档，不再参与朗读")
 
             Button {
                 onDelete()

@@ -13,21 +13,26 @@ final class VoicePlayer: ObservableObject {
     /// 当前是否处在 speak() 会话里（横跨多个 chunk）。bubble 的隐藏倒计时
     /// 轮询这个值，所以 chunk 之间的衔接空隙不要把它翻成 false。
     @Published var isPlaying: Bool = false
+    @Published private(set) var isPaused: Bool = false
     @Published var lastError: String?
 
     private var player: AVAudioPlayer?
     private var currentTask: Task<Void, Never>?
     private var delegate: PlayerDelegate?
-    /// 当前 chunk 播完时要 resume 的 continuation。cancel() 时直接 resume 一下，
-    /// 让 playAndWait 返回，外层 loop 看到 Task.isCancelled 后收尾。
-    private var pendingPlaybackContinuation: CheckedContinuation<Void, Never>?
+    private var sessionID = UUID()
+    private var playbackID: UUID?
+    private var pendingPlaybackContinuation: CheckedContinuation<Bool, Never>?
+    private var pendingResumeContinuation: CheckedContinuation<Void, Never>?
 
-    /// - onReady: 「首个 chunk 真的开始播 / 出错 / 取消」三种情况都会调一次。
+    /// - onReady: 首段开始播放或当前会话出错时调用一次；已被替代的旧会话不再更新气泡。
     /// - onFinish: 全部 chunk 自然播完（true），或被取消 / 失败（false）。
     func speak(text: String, using provider: TTSProvider,
                onReady: (@MainActor () -> Void)? = nil,
                onFinish: (@MainActor (Bool) -> Void)? = nil) {
         cancel()
+        lastError = nil
+        let session = UUID()
+        sessionID = session
         let snapshot = Self.normalizeForSpeech(text)
         let chunks = Self.chunkForTTS(snapshot)
         guard !chunks.isEmpty else {
@@ -40,9 +45,10 @@ final class VoicePlayer: ObservableObject {
         final class Once { var done = false }
         let readyFlag = Once()
         let finishFlag = Once()
-        let fireReady: @MainActor () -> Void = {
+        let fireReady: @MainActor () -> Void = { [weak self] in
             guard !readyFlag.done else { return }
             readyFlag.done = true
+            guard self?.sessionID == session else { return }
             onReady?()
         }
         let fireFinish: @MainActor (Bool) -> Void = { natural in
@@ -59,8 +65,8 @@ final class VoicePlayer: ObservableObject {
             }
             var startedAudio = false
             for chunk in chunks {
-                if Task.isCancelled {
-                    self.endSession()
+                if Task.isCancelled || self.sessionID != session {
+                    self.endSession(session: session)
                     fireReady(); fireFinish(false); return
                 }
                 let pieces: [Data]
@@ -71,93 +77,146 @@ final class VoicePlayer: ObservableObject {
                         pieces = [try await provider.synthesize(chunk)]
                     }
                 } catch is CancellationError {
-                    self.endSession()
+                    self.endSession(session: session)
                     fireReady(); fireFinish(false); return
                 } catch {
-                    // URLSession 取消会抛 URLError(.cancelled)；这里一并归到"取消"路径，
-                    // lastError 留个非空（cancelled 也算）方便 debug；但 onFinish(false) 该报还是要报。
-                    self.lastError = String(describing: error)
-                    self.endSession()
+                    if self.sessionID == session { self.lastError = String(describing: error) }
+                    self.endSession(session: session)
                     fireReady(); fireFinish(false); return
                 }
-                if Task.isCancelled {
-                    self.endSession()
+                if Task.isCancelled || self.sessionID != session {
+                    self.endSession(session: session)
                     fireReady(); fireFinish(false); return
                 }
                 for data in pieces {
+                    await self.waitUntilResumed(session: session)
+                    guard !Task.isCancelled, self.sessionID == session else {
+                        fireFinish(false); return
+                    }
                     do {
-                        try self.startPlayback(data: data)
+                        try await self.playAndWait(data: data, session: session) {
+                            if !startedAudio {
+                                startedAudio = true
+                                fireReady()
+                            }
+                        }
+                    } catch is CancellationError {
+                        self.endSession(session: session)
+                        fireReady(); fireFinish(false); return
                     } catch {
-                        self.lastError = String(describing: error)
-                        self.endSession()
+                        if self.sessionID == session { self.lastError = String(describing: error) }
+                        self.endSession(session: session)
                         fireReady(); fireFinish(false); return
                     }
-                    if !startedAudio {
-                        startedAudio = true
-                        fireReady()
-                    }
-                    await self.waitForPlaybackEnd()
-                    // 走到这里：要么自然播完，要么 cancel() 把 player.stop() 调了。
-                    if Task.isCancelled {
-                        self.endSession()
+                    // 暂停发生在两段音频之间时，也不要推进到下一段或下一条便签。
+                    await self.waitUntilResumed(session: session)
+                    if Task.isCancelled || self.sessionID != session {
+                        self.endSession(session: session)
                         fireFinish(false); return
                     }
                 }
             }
+            guard self.sessionID == session else { fireFinish(false); return }
             self.lastError = nil
-            self.endSession()
+            self.endSession(session: session)
             fireFinish(true)
         }
     }
 
+    func pause() {
+        guard isPlaying, !isPaused else { return }
+        isPaused = true
+        player?.pause()
+    }
+
+    func resume() {
+        guard isPlaying, isPaused else { return }
+        isPaused = false
+        player?.play()
+        if let continuation = pendingResumeContinuation {
+            pendingResumeContinuation = nil
+            continuation.resume()
+        }
+    }
+
     func cancel() {
+        sessionID = UUID()
         currentTask?.cancel()
         currentTask = nil
         player?.stop()
         player = nil
+        delegate = nil
+        playbackID = nil
         // 让正在 await 的 playAndWait 立刻返回；外层 loop 看到 isCancelled 后会自己收尾。
         if let cont = pendingPlaybackContinuation {
             pendingPlaybackContinuation = nil
-            cont.resume()
+            cont.resume(returning: false)
         }
-        // 立刻给 UI 一个"停了"的反馈，task 后续也会 endSession 把它再设一次，幂等。
+        if let continuation = pendingResumeContinuation {
+            pendingResumeContinuation = nil
+            continuation.resume()
+        }
+        isPaused = false
         isPlaying = false
     }
 
     /// session 结束（自然完成 / 失败 / 取消都走这）。
-    private func endSession() {
+    private func endSession(session: UUID) {
+        guard sessionID == session else { return }
         player?.stop()
         player = nil
+        delegate = nil
+        playbackID = nil
+        currentTask = nil
+        isPaused = false
         isPlaying = false
     }
 
-    private func startPlayback(data: Data) throws {
+    private func waitUntilResumed(session: UUID) async {
+        while isPaused, sessionID == session, !Task.isCancelled {
+            await withCheckedContinuation { continuation in
+                pendingResumeContinuation = continuation
+            }
+        }
+    }
+
+    private func playAndWait(data: Data, session: UUID, onReady: () -> Void) async throws {
         let p = try AVAudioPlayer(data: data)
-        let d = PlayerDelegate { [weak self] _ in
+        let playback = UUID()
+        playbackID = playback
+        let d = PlayerDelegate { [weak self] successful in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.sessionID == session, self.playbackID == playback else { return }
                 if let cont = self.pendingPlaybackContinuation {
                     self.pendingPlaybackContinuation = nil
-                    cont.resume()
+                    self.player = nil
+                    self.delegate = nil
+                    self.playbackID = nil
+                    cont.resume(returning: successful)
                 }
             }
         }
         delegate = d
         p.delegate = d
         p.prepareToPlay()
-        p.play()
         player = p
+        let successful = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            // 先安装 continuation 再开播，极短音频也不会漏掉完成通知。
+            pendingPlaybackContinuation = cont
+            if p.play() {
+                onReady()
+            } else {
+                pendingPlaybackContinuation = nil
+                cont.resume(returning: false)
+            }
+        }
+        guard sessionID == session, !Task.isCancelled else { throw CancellationError() }
+        guard successful else { throw PlaybackError.couldNotPlay }
     }
 
-    private func waitForPlaybackEnd() async {
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            // cancel() / 上一次 finish 没 resume 干净的话，这里直接收尾，避免悬挂。
-            if let stale = pendingPlaybackContinuation {
-                pendingPlaybackContinuation = nil
-                stale.resume()
-            }
-            pendingPlaybackContinuation = cont
-        }
+    private enum PlaybackError: LocalizedError {
+        case couldNotPlay
+        var errorDescription: String? { "语音播放失败，请重试。" }
     }
 
     /// 合成前的文本规整。目前只做一件事：把列表编号「1. / 2) / 3、」转成中文「一、二、三、」，
@@ -254,5 +313,9 @@ private final class PlayerDelegate: NSObject, AVAudioPlayerDelegate {
     }
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         onFinish(flag)
+    }
+
+    func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        onFinish(false)
     }
 }
