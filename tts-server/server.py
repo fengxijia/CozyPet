@@ -177,9 +177,22 @@ def _encode_mp3(audio: np.ndarray, sample_rate: int) -> bytes:
             ac=1,
         )
         .output("pipe:1", format="mp3", audio_bitrate="128k")
-        .run(input=pcm, capture_stdout=True, capture_stderr=True, quiet=True)
+        .run(cmd=_ffmpeg_binary(), input=pcm, capture_stdout=True, capture_stderr=True, quiet=True)
     )
     return out
+
+
+def _ffmpeg_binary() -> str:
+    """GUI 启动的进程 PATH 里常常没有 Homebrew，按 PATH → 常见安装位置依次找。"""
+    import shutil
+
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    for candidate in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
+        if os.path.exists(candidate):
+            return candidate
+    return "ffmpeg"
 
 
 app = FastAPI(title="Pet TTS (Bert-VITS2 Taffy v2.3)")

@@ -124,10 +124,18 @@ final class LocalTTSServer: ObservableObject {
         p.arguments = [serverScript.path]
         p.currentDirectoryURL = cwd
 
-        // 把 venv 的 bin 塞 PATH 前面 —— ffmpeg、huggingface-cli 找得到
+        // 从 Finder / 登录项启动的 App 拿到的 PATH 只有 /usr/bin:/bin:/usr/sbin:/sbin，
+        // 不含 Homebrew；ffmpeg 找不到时没缓存的句子全部合成失败（只有缓存里的开场白能念）。
+        // 所以显式把 venv 和 Homebrew 的 bin 放到 PATH 前面。
         var env = ProcessInfo.processInfo.environment
         let venvBin = AppPaths.ttsServerDir.appendingPathComponent("venv/bin").path
-        env["PATH"] = "\(venvBin):\(env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")"
+        let inherited = (env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
+            .split(separator: ":").map(String.init)
+        var path: [String] = []
+        for dir in [venvBin, "/opt/homebrew/bin", "/usr/local/bin"] + inherited where !path.contains(dir) {
+            path.append(dir)
+        }
+        env["PATH"] = path.joined(separator: ":")
         env["PYTHONUNBUFFERED"] = "1"
         // 不希望子进程沿用 Xcode 的开发证书路径之类的乱七八糟变量；上面已经覆盖关键的
         p.environment = env
